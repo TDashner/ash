@@ -54,7 +54,7 @@ jobs:
         elixir: ["1.19.3"]
     services:
       pg:
-        image: postgres:16
+        image: postgres:18
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -64,15 +64,18 @@ jobs:
     env:
       ASH_CI: true
       ASH_VERSION: local
+      # must match the `pg` service image; ash_postgres assumes the newest
+      # PostgreSQL when unset and runs migrations the server can't handle
+      PG_VERSION: "18"
       # data layers should be tested against main of `ash_sql`
       ASH_SQL_VERSION: main
     steps:
       - name: Harden the runner (Audit all outbound calls)
-        uses: step-security/harden-runner@05e31511f85b41b11d1cf0ef85d0992719546e2c # v2.21.0
+        uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
         with:
           egress-policy: audit
 
-      - run: sudo apt-get install --yes erlang-dev
+      - run: sudo apt-get update && sudo apt-get install --yes erlang-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{matrix.project.org}}/${{matrix.project.name}}

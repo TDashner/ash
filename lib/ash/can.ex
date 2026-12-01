@@ -184,6 +184,8 @@ defmodule Ash.Can do
           {resource, action_or_query_or_changeset, input, opts}
       end
 
+    check_actor_as_of!(actor, Ash.Temporal.resolve_write_as_of(opts[:as_of]))
+
     subject =
       build_subject(action_or_query_or_changeset, resource, input, actor, pre_flight?, opts)
 
@@ -235,15 +237,50 @@ defmodule Ash.Can do
 
       case Ash.Domain.Info.resource(domain, resource) do
         {:ok, _} ->
-          domain
-          |> run_check(actor, subject, opts)
-          |> alter_source(domain, actor, subject, opts)
+          Ash.Actions.Helpers.authorization_span(subject, :run_checks, opts, fn ->
+            domain
+            |> run_check(actor, subject, opts)
+            |> alter_source(domain, actor, subject, opts)
+          end)
 
         {:error, error} ->
           {:error, error}
       end
     end
   end
+
+  # An actor's attributes are trusted exactly as provided, but a temporal authorization reads
+  # data `as_of` its instant. If the actor was fetched as of a *different* instant than the
+  # one being authorized, the decision mixes the actor's state at one time with data at
+  # another — a silent inconsistency. Reject it. (Only compares when both are concrete
+  # instants: a `:now`/absent `as_of`, or an actor with no `as_of` stamp — e.g. a
+  # non-temporal actor — has nothing to conflict and is allowed through.)
+  defp check_actor_as_of!(actor, %DateTime{} = as_of) do
+    case actor do
+      %{__metadata__: %{as_of: %DateTime{} = actor_as_of}} ->
+        if DateTime.compare(actor_as_of, as_of) != :eq do
+          raise ArgumentError, """
+          Mismatched `as_of` between the actor and the authorization request.
+
+          The actor was fetched as of #{inspect(actor_as_of)}, but authorization was requested
+          as of #{inspect(as_of)}. An actor's attributes are trusted as provided, while data is
+          read as of the query's instant — mixing two different instants yields inconsistent
+          authorization decisions.
+
+          Fetch the actor as of the same instant you are authorizing:
+
+              actor = Ash.get!(Resource, id, as_of: as_of)
+
+          See the "Authorization" section of the "Temporal Resources" guide.
+          """
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp check_actor_as_of!(_actor, _as_of), do: :ok
 
   @doc """
   Evaluates field policies for the given fields in the context of the given
@@ -403,8 +440,7 @@ defmodule Ash.Can do
             :boolean,
             async?: false,
             actor: actor,
-            tenant: tenant,
-            authorize?: false
+            tenant: tenant
           )
 
         calculation
@@ -506,6 +542,7 @@ defmodule Ash.Can do
       %Ash.ActionInput{} = action_input ->
         action_input
         |> Ash.ActionInput.set_tenant(opts[:tenant] || action_input.tenant)
+        |> Ash.ActionInput.set_as_of(opts[:as_of] || action_input.as_of)
         |> Ash.ActionInput.set_context(%{
           private: %{actor: actor, pre_flight_authorization?: pre_flight?}
         })
@@ -513,6 +550,7 @@ defmodule Ash.Can do
       %Ash.Query{} = query ->
         query
         |> Ash.Query.set_tenant(opts[:tenant] || query.tenant)
+        |> Ash.Query.as_of(opts[:as_of] || query.as_of)
         |> Ash.Query.set_context(%{
           private: %{actor: actor, pre_flight_authorization?: pre_flight?}
         })
@@ -520,6 +558,7 @@ defmodule Ash.Can do
       %Ash.Changeset{} = changeset ->
         changeset
         |> Ash.Changeset.set_tenant(opts[:tenant] || changeset.tenant)
+        |> Ash.Changeset.as_of(opts[:as_of] || changeset.as_of)
         |> Ash.Changeset.set_context(%{
           private: %{actor: actor, pre_flight_authorization?: pre_flight?}
         })
@@ -529,6 +568,7 @@ defmodule Ash.Can do
           Ash.Changeset.for_update(opts[:data], name, input,
             actor: actor,
             tenant: opts[:tenant],
+            as_of: opts[:as_of],
             context: opts[:context]
           )
         else
@@ -537,6 +577,7 @@ defmodule Ash.Can do
           |> Ash.Changeset.for_update(name, input,
             actor: actor,
             tenant: opts[:tenant],
+            as_of: opts[:as_of],
             context: opts[:context]
           )
         end
@@ -545,6 +586,7 @@ defmodule Ash.Can do
         Ash.Changeset.for_create(resource, name, input,
           actor: actor,
           tenant: opts[:tenant],
+          as_of: opts[:as_of],
           context: opts[:context]
         )
 
@@ -552,6 +594,7 @@ defmodule Ash.Can do
         Ash.Query.for_read(resource, name, input,
           actor: actor,
           tenant: opts[:tenant],
+          as_of: opts[:as_of],
           context: opts[:context]
         )
 
@@ -560,6 +603,7 @@ defmodule Ash.Can do
           Ash.Changeset.for_destroy(opts[:data], name, input,
             actor: actor,
             tenant: opts[:tenant],
+            as_of: opts[:as_of],
             context: opts[:context]
           )
         else
@@ -568,6 +612,7 @@ defmodule Ash.Can do
           |> Ash.Changeset.for_destroy(name, input,
             actor: actor,
             tenant: opts[:tenant],
+            as_of: opts[:as_of],
             context: opts[:context]
           )
         end
@@ -576,6 +621,7 @@ defmodule Ash.Can do
         Ash.ActionInput.for_action(resource, name, input,
           actor: actor,
           tenant: opts[:tenant],
+          as_of: opts[:as_of],
           context: opts[:context]
         )
 
@@ -1115,7 +1161,7 @@ defmodule Ash.Can do
                         fn query, results ->
                           context = Map.merge(context, %{data: results, query: query})
 
-                          case Ash.Authorizer.check(authorizer, authorizer_state, context) do
+                          case check_with_span(authorizer, authorizer_state, context, opts) do
                             :authorized ->
                               {:ok, results}
 
@@ -1189,7 +1235,7 @@ defmodule Ash.Can do
                       |> Ash.Query.authorize_results(fn query, results ->
                         context = Map.merge(context, %{data: results, query: query})
 
-                        case Ash.Authorizer.check(authorizer, authorizer_state, context) do
+                        case check_with_span(authorizer, authorizer_state, context, opts) do
                           :authorized ->
                             {:ok, results}
 
@@ -1673,6 +1719,7 @@ defmodule Ash.Can do
         case Ash.DataLayer.run_query(data_layer_query, resource) do
           {:ok, [_ | _]} -> {:ok, true}
           {:ok, []} -> {:ok, false}
+          {:error, :no_rollback, error} -> {:error, error}
           {:error, error} -> {:error, error}
         end
 
@@ -1681,10 +1728,18 @@ defmodule Ash.Can do
     end
   end
 
+  defp check_with_span(authorizer, state, context, opts) do
+    subject = context.changeset || context.query || context.action_input
+
+    Ash.Actions.Helpers.authorization_span(subject, :runtime_check, opts, fn ->
+      Ash.Authorizer.check(authorizer, state, context)
+    end)
+  end
+
   defp delegate_to_authorizer_check(authorizer, authorizer_state, context, changeset, record) do
     context = Map.merge(context, %{data: [record], changeset: changeset})
 
-    case Ash.Authorizer.check(authorizer, authorizer_state, context) do
+    case check_with_span(authorizer, authorizer_state, context, []) do
       :authorized ->
         {:ok, [record]}
 

@@ -33,6 +33,57 @@ defmodule ThisTest.Obj do
   attributes do
     uuid_v7_primary_key :id
     attribute :name, :string, allow_nil?: false, public?: true
+    attribute :email, :ci_string, public?: true
+    attribute :data, :term, public?: true
+  end
+end
+
+defmodule ThisTest.Scored do
+  use Ash.Resource,
+    domain: Ash.Test.Domain,
+    data_layer: Ash.DataLayer.Ets
+
+  actions do
+    defaults [:read, create: :*]
+  end
+
+  attributes do
+    uuid_v7_primary_key :id
+    attribute :score, :integer, allow_nil?: false, public?: true
+  end
+
+  relationships do
+    has_many :children, ThisTest.ScoredChild, public?: true
+  end
+
+  calculations do
+    calculate :strict_score, :integer, expr(score), allow_nil?: false, public?: true
+    calculate :loose_score, :integer, expr(score), public?: true
+  end
+
+  aggregates do
+    count :child_count, :children, public?: true
+    sum :child_total, :children, :score, default: 0, public?: true
+    sum :child_total_nullable, :children, :score, public?: true
+  end
+end
+
+defmodule ThisTest.ScoredChild do
+  use Ash.Resource,
+    domain: Ash.Test.Domain,
+    data_layer: Ash.DataLayer.Ets
+
+  actions do
+    defaults [:read, create: :*]
+  end
+
+  attributes do
+    uuid_v7_primary_key :id
+    attribute :score, :integer, public?: true
+  end
+
+  relationships do
+    belongs_to :scored, ThisTest.Scored, public?: true
   end
 end
 
@@ -111,7 +162,7 @@ defmodule Ash.Test.PageTest do
     end
   end
 
-  describe "keyset cursor input validation (GHSA-j35q-v8h8-7mwq)" do
+  describe "keyset cursor input validation (GHSA-j35q-v8h8-7mwq, GHSA-m5v6-3qwf-6w9r)" do
     alias Ash.Page.Keyset
 
     setup do
@@ -119,41 +170,48 @@ defmodule Ash.Test.PageTest do
     end
 
     test "accepts a normal, small cursor", %{query: query, sort: sort} do
-      cursor = Base.encode64(:erlang.term_to_binary([Ash.UUID.generate()]))
-      assert {:ok, _} = Keyset.filter(query, cursor, sort, :after)
+      assert {:ok, _} = Keyset.filter(query, json_keyset([Ash.UUID.generate()]), sort, :after)
     end
 
-    test "rejects an oversized uncompressed cursor", %{query: query, sort: sort} do
-      # A single sort value (matching the one sort field) large enough to exceed
-      # the byte-size cap, so this exercises the size guard rather than a shape
-      # mismatch.
-      cursor = Base.encode64(:erlang.term_to_binary([List.duplicate(0, 20_000)]))
+    test "rejects an oversized cursor", %{query: query, sort: sort} do
+      cursor = json_keyset([String.duplicate("a", 20_000)])
 
       assert {:error, %Ash.Error.Page.InvalidKeyset{}} =
                Keyset.filter(query, cursor, sort, :after)
     end
 
-    test "rejects the reported keyset bomb (compressed list of integers)",
-         %{query: query, sort: sort} do
-      # Ash never emits compressed cursors, so any compressed payload is hostile
-      # and is rejected without inflating it. The compressed form is tiny on the
-      # wire yet would inflate to tens of MB.
-      bomb =
-        List.duplicate(0, 2_000_000)
-        |> :erlang.term_to_binary([{:compressed, 9}])
-        |> Base.encode64()
+    test "rejects a JSON cursor that isn't a list", %{query: query, sort: sort} do
+      cursor = json_keyset(%{"id" => Ash.UUID.generate()})
 
-      assert byte_size(bomb) < 10_000
-      assert {:error, %Ash.Error.Page.InvalidKeyset{}} = Keyset.filter(query, bomb, sort, :after)
+      assert {:error, %Ash.Error.Page.InvalidKeyset{}} =
+               Keyset.filter(query, cursor, sort, :after)
     end
 
-    test "rejects a cursor whose decoded value contains an expression (GHSA-3gq3-9xm3-c8v3)",
-         %{query: query, sort: sort} do
-      # A forged cursor whose sort value is an `Ash.Query.Call` (an expression),
-      # which would otherwise be spliced into the filter as a value and evaluated
-      # as a fragment -> SQL injection / RCE depending on the data layer.
-      call = %Ash.Query.Call{name: :fragment, args: ["arbitrary"], relationship_path: []}
-      cursor = Base.encode64(:erlang.term_to_binary([call]))
+    test "rejects a term cursor without a signing secret", %{query: query, sort: sort} do
+      cursor = Base.encode64(:erlang.term_to_binary([Ash.UUID.generate()]))
+
+      assert {:error, %Ash.Error.Page.InvalidKeyset{}} =
+               Keyset.filter(query, cursor, sort, :after)
+    end
+
+    test "rejects a term cursor containing a gadget struct", %{query: query} do
+      # `[:safe]` deserialization produces structs built from atoms that already
+      # exist, so a term cursor must never be decoded unless it is signed. Here an
+      # Ecto dynamic wrapped in an `Ash.CiString`, which `:ci_string` casting
+      # passes through.
+      sort = [{:email, :asc}, {:id, :asc}]
+      gadget = struct(Ecto.Query.DynamicExpr, binding: :gadget)
+      term = [struct(Ash.CiString, string: {gadget}), Ash.UUID.generate()]
+      cursor = Base.encode64(:erlang.term_to_binary(term))
+
+      assert {:error, %Ash.Error.Page.InvalidKeyset{}} =
+               Keyset.filter(query, cursor, sort, :after)
+    end
+
+    test "a JSON cursor can't express a struct", %{query: query} do
+      # The closest JSON gets to a struct is a map, which `:ci_string` won't cast
+      sort = [{:email, :asc}, {:id, :asc}]
+      cursor = json_keyset([%{"__struct__" => "Elixir.Ash.CiString"}, Ash.UUID.generate()])
 
       assert {:error, %Ash.Error.Page.InvalidKeyset{}} =
                Keyset.filter(query, cursor, sort, :after)
@@ -163,10 +221,129 @@ defmodule Ash.Test.PageTest do
          %{query: query, sort: sort} do
       # `:id` is a uuid; a value that isn't a valid uuid can never be a legitimate
       # keyset value for that field and is rejected on ingest.
-      cursor = Base.encode64(:erlang.term_to_binary([%{not: "a uuid"}]))
+      cursor = json_keyset([%{"not" => "a uuid"}])
 
       assert {:error, %Ash.Error.Page.InvalidKeyset{}} =
                Keyset.filter(query, cursor, sort, :after)
+    end
+  end
+
+  describe "keyset encoding" do
+    alias Ash.Page.Keyset
+
+    defp obj(attrs) do
+      struct(
+        ThisTest.Obj,
+        Map.merge(%{id: Ash.UUID.generate(), name: "a", __metadata__: %{}}, attrs)
+      )
+    end
+
+    defp keyset_of(record, sort) do
+      [%{__metadata__: %{keyset: keyset}}] =
+        Keyset.data_with_keyset([record], ThisTest.Obj, sort)
+
+      keyset
+    end
+
+    test "values that survive a JSON round trip are encoded as JSON" do
+      record = obj(%{email: Ash.CiString.new("Some@Example.com")})
+      sort = [{:email, :asc}, {:id, :asc}]
+      keyset = keyset_of(record, sort)
+
+      assert keyset == json_keyset(["Some@Example.com", record.id])
+      assert {:ok, _} = Keyset.filter(Ash.Query.new(ThisTest.Obj), keyset, sort, :after)
+    end
+
+    test "values with no JSON form have no keyset without a signing secret" do
+      record = obj(%{data: {:a, 1}})
+      sort = [{:data, :asc}, {:id, :asc}]
+
+      assert keyset_of(record, sort) == nil
+
+      assert_raise ArgumentError, ~r/sorted by :data.*keyset_signing_secret/s, fn ->
+        Keyset.ensure_keysets!([%{record | __metadata__: %{keyset: nil}}], ThisTest.Obj, sort)
+      end
+    end
+  end
+
+  describe "keyset filters and allow_nil?" do
+    alias Ash.Page.Keyset
+    require Ash.Expr
+
+    defp keyset_filter(query) do
+      cursor = json_keyset([5])
+      {:ok, filter} = Keyset.filter(query, cursor, query.sort, :after)
+      filter
+    end
+
+    defp checks_nil?(filter), do: inspect(filter) =~ "is_nil"
+
+    defp anonymous_score(opts) do
+      Ash.Query.Calculation.new(
+        :anonymous_score,
+        Ash.Resource.Calculation.Expression,
+        [expr: Ash.Expr.expr(score)],
+        :integer,
+        [],
+        opts
+      )
+    end
+
+    test "an allow_nil?: false attribute sort has no nil checks" do
+      refute ThisTest.Scored |> Ash.Query.sort(score: :asc) |> keyset_filter() |> checks_nil?()
+    end
+
+    test "an allow_nil?: false calculation sort has no nil checks" do
+      refute ThisTest.Scored
+             |> Ash.Query.sort(strict_score: :asc)
+             |> keyset_filter()
+             |> checks_nil?()
+    end
+
+    test "a nullable calculation sort keeps its nil checks" do
+      assert ThisTest.Scored
+             |> Ash.Query.sort(loose_score: :asc)
+             |> keyset_filter()
+             |> checks_nil?()
+    end
+
+    test "an anonymous calculation can declare allow_nil?: false" do
+      {:ok, calc} = anonymous_score(allow_nil?: false)
+
+      refute ThisTest.Scored
+             |> Ash.Query.sort([{calc, :asc}])
+             |> keyset_filter()
+             |> checks_nil?()
+    end
+
+    test "an aggregate that is never nil has no nil checks" do
+      refute ThisTest.Scored
+             |> Ash.Query.sort(child_count: :asc)
+             |> keyset_filter()
+             |> checks_nil?()
+    end
+
+    test "an aggregate with a default has no nil checks" do
+      refute ThisTest.Scored
+             |> Ash.Query.sort(child_total: :asc)
+             |> keyset_filter()
+             |> checks_nil?()
+    end
+
+    test "a nullable aggregate keeps its nil checks" do
+      assert ThisTest.Scored
+             |> Ash.Query.sort(child_total_nullable: :asc)
+             |> keyset_filter()
+             |> checks_nil?()
+    end
+
+    test "an anonymous calculation is nullable by default" do
+      {:ok, calc} = anonymous_score([])
+
+      assert ThisTest.Scored
+             |> Ash.Query.sort([{calc, :asc}])
+             |> keyset_filter()
+             |> checks_nil?()
     end
   end
 
@@ -311,5 +488,29 @@ defmodule Ash.Test.PageTest do
 
       assert Enum.map(page.results, & &1.id) == Enum.take(ids, 3)
     end
+
+    test "run caps the page at max_page_size and reports more?", %{ids: ids} do
+      %{run: run, query: query} = data_layer_query(offset: 0, limit: 100)
+
+      assert {:ok, %Ash.Page.Offset{results: results, limit: 5, more?: true}} = run.(query)
+      assert Enum.map(results, & &1.id) == Enum.take(ids, 5)
+      assert_received {:after_action_count, 5}
+    end
+
+    test "load caps raw rows at max_page_size and reports more?", %{ids: ids} do
+      %{load: load, query: query, ash_query: ash_query} = data_layer_query(offset: 0, limit: 100)
+
+      {:ok, raw_rows} = Ash.DataLayer.run_query(query, ThisTest.Obj)
+      assert length(raw_rows) == 6
+
+      assert {:ok, %Ash.Page.Offset{results: results, limit: 5, more?: true}} =
+               load.(ash_query, raw_rows)
+
+      assert Enum.map(results, & &1.id) == Enum.take(ids, 5)
+    end
+  end
+
+  defp json_keyset(values) do
+    Base.encode64(Jason.encode!(values))
   end
 end

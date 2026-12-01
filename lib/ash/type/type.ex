@@ -135,6 +135,9 @@ defmodule Ash.Type do
   Ash.Query.filter(expr(coordinates[:x] == 1))
   ```
 
+  A composite type acts as `:map` (see `c:acts_as/1`), so it is accepted by functions that
+  declare a `:map` argument.
+
   And you can also *construct* composite types in expressions, for example:
 
   ```elixir
@@ -386,7 +389,8 @@ defmodule Ash.Type do
   `:atom` attribute is accepted there because `Ash.Type.Atom` acts as
   `:string`, and an `Ash.Type.Enum` is accepted because it acts as `:atom`,
   which in turn acts as `:string`. Return `nil` (the default) if the type
-  stands in for nothing else.
+  stands in for nothing else. A composite type (see `c:composite?/1`) that
+  returns `nil` acts as `:map`.
   """
   @callback acts_as(constraints) :: t() | nil
 
@@ -611,6 +615,17 @@ defmodule Ash.Type do
   *Do not define this* if `==` is sufficient for your type. See `c:simple_equality?/0` for more.
   """
   @callback equal?(term, term) :: boolean
+
+  @doc """
+  Determine if two valid instances of the type are equal, given the type's constraints.
+
+  Defaults to calling `c:equal?/2`. Define this instead of `c:equal?/2` if your type
+  needs its constraints to compare values, for example to compare nested values
+  using the types described by those constraints.
+
+  *Do not define this* if `==` is sufficient for your type. See `c:simple_equality?/0` for more.
+  """
+  @callback equal?(term, term, constraints) :: boolean
 
   @doc """
   Whether or not `==` can be used to compare instances of the type.
@@ -1040,6 +1055,7 @@ defmodule Ash.Type do
     def ecto_type(unquote(name)), do: ecto_type(unquote(mod))
   end
 
+  # sobelow_skip ["DOS.ModuleConcat"]
   def ecto_type(type) do
     if Ash.Resource.Info.resource?(type) do
       Module.concat(type, EctoType)
@@ -1368,6 +1384,11 @@ defmodule Ash.Type do
                   string when is_binary(string) ->
                     [message: string, index: index]
 
+                  error when is_exception(error) ->
+                    error
+                    |> Ash.Error.to_ash_error()
+                    |> Ash.Error.set_path([index])
+
                   vars ->
                     Keyword.put(vars, :index, index)
                 end)
@@ -1481,8 +1502,12 @@ defmodule Ash.Type do
     type = get_type(type)
 
     if ash_type?(type) && function_exported?(type, :acts_as, 1) do
-      type.acts_as(constraints)
+      type.acts_as(constraints) || composite_acts_as(type, constraints)
     end
+  end
+
+  defp composite_acts_as(type, constraints) do
+    if function_exported?(type, :composite?, 1) && type.composite?(constraints), do: :map
   end
 
   @doc """
@@ -1696,17 +1721,21 @@ defmodule Ash.Type do
 
   Maps to `Ecto.Type.equal?/3`
   """
-  @spec equal?(t(), term, term) :: boolean
-  def equal?({:array, type}, [nil | xs], [nil | ys]), do: equal?({:array, type}, xs, ys)
+  @spec equal?(t(), term, term, constraints()) :: boolean
+  def equal?(type, left, right, constraints \\ [])
 
-  def equal?({:array, type}, [x | xs], [y | ys]),
-    do: equal?(type, x, y) && equal?({:array, type}, xs, ys)
+  def equal?(_type, nil, nil, _constraints), do: true
 
-  def equal?({:array, _}, [], []), do: true
-  def equal?({:array, _}, _, _), do: false
+  def equal?({:array, type}, [x | xs], [y | ys], constraints),
+    do:
+      equal?(type, x, y, constraints[:items] || []) &&
+        equal?({:array, type}, xs, ys, constraints)
 
-  def equal?(type, left, right) do
-    type.equal?(left, right)
+  def equal?({:array, _}, [], [], _), do: true
+  def equal?({:array, _}, _, _, _), do: false
+
+  def equal?(type, left, right, constraints) do
+    get_type(type).equal?(left, right, constraints)
   end
 
   @doc """
@@ -1799,6 +1828,10 @@ defmodule Ash.Type do
   This is used for types that can be "loaded through". For example, maps, unions and structs.
   If they have keys that are embedded types, for example, we want to be able to apply a load
   statements to their contents.
+
+  `nil`, `%Ash.ForbiddenField{}` and `%Ash.NotLoaded{}` values are returned as they are,
+  whether passed alone or inside the list of values. Only the remaining values reach the
+  type's `c:load/4`.
   """
   @spec load(
           type :: Ash.Type.t(),
@@ -1811,6 +1844,7 @@ defmodule Ash.Type do
   def load(_, [], _, _, _), do: {:ok, []}
   def load(_, nil, _, _, _), do: {:ok, nil}
   def load(_, %Ash.ForbiddenField{} = value, _, _, _), do: {:ok, value}
+  def load(_, %Ash.NotLoaded{} = value, _, _, _), do: {:ok, value}
 
   def load({:array, type}, values, loads, constraints, context) do
     load(type, values, loads, item_constraints(constraints), context)
@@ -1825,14 +1859,57 @@ defmodule Ash.Type do
       ) do
     type = get_type(type)
 
-    splice_with_type(type, values, fn values ->
-      if can_load?(type, constraints) do
-        type.load(values, loads, constraints, context)
-      else
-        {:error, Ash.Error.Query.InvalidLoad.exception(load: loads)}
-      end
+    splice_unloadable_values(values, fn values ->
+      splice_with_type(type, values, fn values ->
+        if can_load?(type, constraints) do
+          type.load(values, loads, constraints, context)
+        else
+          {:error, Ash.Error.Query.InvalidLoad.exception(load: loads)}
+        end
+      end)
     end)
   end
+
+  # Sets aside `%Ash.ForbiddenField{}` and `%Ash.NotLoaded{}` values, which have
+  # nothing to load through, and puts them back in their original positions.
+  # This happens here rather than in `c:splice_nil_values/2` so that types
+  # overriding that callback don't each have to repeat it.
+  defp splice_unloadable_values(values, callback) when is_list(values) do
+    {loadable, set_aside} =
+      values
+      |> Enum.with_index()
+      |> Enum.reduce({[], []}, fn {value, index}, {loadable, set_aside} ->
+        if unloadable_value?(value) do
+          {loadable, [{index, value} | set_aside]}
+        else
+          {[value | loadable], set_aside}
+        end
+      end)
+
+    case {loadable, set_aside} do
+      {_, []} ->
+        callback.(values)
+
+      {[], _} ->
+        {:ok, values}
+
+      {loadable, set_aside} ->
+        with {:ok, loaded} <- callback.(Enum.reverse(loadable)) do
+          {:ok,
+           set_aside
+           |> Enum.reverse()
+           |> Enum.reduce(loaded, fn {index, value}, loaded ->
+             List.insert_at(loaded, index, value)
+           end)}
+        end
+    end
+  end
+
+  defp splice_unloadable_values(value, callback), do: callback.(value)
+
+  defp unloadable_value?(%Ash.ForbiddenField{}), do: true
+  defp unloadable_value?(%Ash.NotLoaded{}), do: true
+  defp unloadable_value?(_), do: false
 
   defp splice_with_type(type, values, callback) do
     # `function_exported?/3` does not load the module; without ensuring the
@@ -2106,8 +2183,8 @@ defmodule Ash.Type do
         end
 
         @impl true
-        def equal?(left, right, _params) do
-          @parent.equal?(left, right)
+        def equal?(left, right, params) do
+          @parent.equal?(left, right, params)
         end
 
         @impl true
@@ -2603,7 +2680,16 @@ defmodule Ash.Type do
        when not is_nil(default) and not is_function(default) do
     case Ash.Type.cast_input(type, default, constraints) do
       {:ok, value} ->
-        {:ok, %{thing | default: value}}
+        if literal?(value) do
+          {:ok, %{thing | default: value}}
+        else
+          # The cast value cannot be embedded as a compile-time literal (for example, a
+          # struct whose fields contain a reference, pid from another process, or local
+          # function). Keep the original, uncast default instead of persisting the cast
+          # result into the DSL state, which would crash `Spark.Dsl.__before_compile__/1`
+          # when it tries to escape it. The default is still cast normally at change time.
+          {:ok, thing}
+        end
 
       :error ->
         {:error, "Could not cast #{inspect(default)} to #{inspect(type)}"}
@@ -2614,6 +2700,13 @@ defmodule Ash.Type do
   end
 
   defp set_default(thing, _type, _constraints), do: {:ok, thing}
+
+  defp literal?(value) do
+    Macro.escape(value)
+    true
+  rescue
+    ArgumentError -> false
+  end
 
   @doc false
   def field_referenced_types(nil), do: []
@@ -2809,7 +2902,8 @@ defmodule Ash.Type do
   # Credit to @immutable from elixir discord for the idea
   defmacro __before_compile__(_env) do
     quote generated: true do
-      if Module.defines?(__MODULE__, {:equal?, 2}, :def) do
+      if Module.defines?(__MODULE__, {:equal?, 2}, :def) ||
+           Module.defines?(__MODULE__, {:equal?, 3}, :def) do
         if !Module.defines?(__MODULE__, {:simple_equality, 0}, :def) do
           @impl true
           def simple_equality?, do: false
@@ -2819,9 +2913,27 @@ defmodule Ash.Type do
           @impl true
           def simple_equality?, do: true
         end
+      end
 
-        @impl true
-        def equal?(left, right), do: left == right
+      cond do
+        Module.defines?(__MODULE__, {:equal?, 2}, :def) &&
+            Module.defines?(__MODULE__, {:equal?, 3}, :def) ->
+          :ok
+
+        Module.defines?(__MODULE__, {:equal?, 2}, :def) ->
+          @impl true
+          def equal?(left, right, _constraints), do: equal?(left, right)
+
+        Module.defines?(__MODULE__, {:equal?, 3}, :def) ->
+          @impl true
+          def equal?(left, right), do: equal?(left, right, [])
+
+        true ->
+          @impl true
+          def equal?(left, right), do: left == right
+
+          @impl true
+          def equal?(left, right, _constraints), do: left == right
       end
 
       if Module.defines?(__MODULE__, {:to_simple_equality_comparable, 1}, :def) do

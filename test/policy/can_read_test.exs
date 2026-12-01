@@ -5,6 +5,7 @@
 defmodule Ash.Test.Policy.CanReadTest do
   @doc false
   use ExUnit.Case, async: true
+  require Ash.Query
 
   alias Ash.Test.Domain, as: Domain
 
@@ -34,6 +35,10 @@ defmodule Ash.Test.Policy.CanReadTest do
     attributes do
       uuid_primary_key :id
       attribute :admin, :boolean, default: false, public?: true
+    end
+
+    relationships do
+      has_many :memberships, Ash.Test.Policy.CanReadTest.Membership, public?: true
     end
   end
 
@@ -372,6 +377,122 @@ defmodule Ash.Test.Policy.CanReadTest do
     end
   end
 
+  defmodule RelationshipProject do
+    @moduledoc false
+    use Ash.Resource, domain: Domain, data_layer: Ash.DataLayer.Ets
+
+    ets do
+      private? true
+    end
+
+    attributes do
+      integer_primary_key :id, writable?: true
+    end
+
+    relationships do
+      has_many :tickets, Ash.Test.Policy.CanReadTest.RelationshipProjectTicket, public?: true
+    end
+
+    actions do
+      defaults [:read, create: [:id]]
+    end
+  end
+
+  defmodule RelationshipProjectTicket do
+    @moduledoc false
+    use Ash.Resource,
+      domain: Domain,
+      data_layer: Ash.DataLayer.Ets,
+      authorizers: [Ash.Policy.Authorizer]
+
+    ets do
+      private? true
+    end
+
+    attributes do
+      integer_primary_key :id, writable?: true
+      attribute :hours, :integer, public?: true
+      attribute :relationship_project_id, :integer, public?: true
+    end
+
+    actions do
+      defaults create: [:id, :hours, :relationship_project_id]
+
+      read :read do
+        primary? true
+        pagination offset?: true, countable: true, required?: false
+      end
+    end
+
+    policies do
+      policy action_type(:read) do
+        authorize_if accessing_from(Ash.Test.Policy.CanReadTest.RelationshipProject, :tickets)
+      end
+    end
+  end
+
+  defmodule MembersOnlyNote do
+    use Ash.Resource,
+      domain: Domain,
+      data_layer: Ash.DataLayer.Ets,
+      authorizers: [Ash.Policy.Authorizer]
+
+    ets do
+      private? true
+    end
+
+    actions do
+      default_accept :*
+      defaults [:read, create: :*]
+    end
+
+    attributes do
+      uuid_primary_key :id
+    end
+
+    policies do
+      policy action_type(:read) do
+        # an unrelated `exists` that follows one of its own resource's relationships
+        authorize_if expr(
+                       exists(
+                         Ash.Test.Policy.CanReadTest.User,
+                         id == ^actor(:id) and exists(memberships, true)
+                       )
+                     )
+      end
+    end
+  end
+
+  defmodule MembersOnlyNoteReply do
+    use Ash.Resource,
+      domain: Domain,
+      data_layer: Ash.DataLayer.Ets,
+      authorizers: [Ash.Policy.Authorizer]
+
+    ets do
+      private? true
+    end
+
+    actions do
+      default_accept :*
+      defaults [:read, create: :*]
+    end
+
+    attributes do
+      uuid_primary_key :id
+    end
+
+    relationships do
+      belongs_to :note, Ash.Test.Policy.CanReadTest.MembersOnlyNote, public?: true
+    end
+
+    policies do
+      policy action_type(:read) do
+        authorize_if can_read(:note)
+      end
+    end
+  end
+
   setup do
     actor = Ash.create!(User, %{}, authorize?: false)
     other = Ash.create!(User, %{}, authorize?: false)
@@ -568,6 +689,42 @@ defmodule Ash.Test.Policy.CanReadTest do
     end
   end
 
+  describe "counting tickets readable through their project" do
+    test "load and count filtered tickets allowed by the project relationship" do
+      RelationshipProject
+      |> Ash.Changeset.for_create(:create, %{id: 1})
+      |> Ash.create!()
+
+      RelationshipProjectTicket
+      |> Ash.Changeset.for_create(:create, %{id: 1, hours: 20, relationship_project_id: 1})
+      |> Ash.create!(authorize?: false)
+
+      actor = %{id: 1}
+
+      for mode <- [:input, :trusted] do
+        query =
+          case mode do
+            :trusted ->
+              Ash.Query.filter(RelationshipProjectTicket, hours > 10)
+
+            :input ->
+              Ash.Query.filter_input(RelationshipProjectTicket, %{hours: %{greater_than: 10}})
+          end
+          |> Ash.Query.page(limit: 10, count: true)
+          |> Ash.Query.for_read(:read, %{}, actor: actor)
+
+        project =
+          RelationshipProject
+          |> Ash.Query.load(tickets: query)
+          |> Ash.Query.for_read(:read, %{}, actor: actor)
+          |> Ash.read_one!()
+
+        assert Enum.map(project.tickets.results, & &1.id) == [1]
+        assert project.tickets.count == 1
+      end
+    end
+  end
+
   describe "non-read actions" do
     test "applies to the original data for updates and destroys", %{actor: actor, other: other} do
       public_post = Ash.create!(Post, %{public: true, author_id: other.id}, authorize?: false)
@@ -595,6 +752,20 @@ defmodule Ash.Test.Policy.CanReadTest do
                unreadable
                |> Ash.Changeset.for_destroy(:destroy, %{}, actor: actor)
                |> Ash.destroy()
+    end
+  end
+
+  describe "unrelated exists in the related resource's policies" do
+    test "stays scoped to its own resource", %{actor: actor, other: other} do
+      Ash.create!(Membership, %{user_id: actor.id}, authorize?: false)
+      note = Ash.create!(MembersOnlyNote, %{}, authorize?: false)
+      reply = Ash.create!(MembersOnlyNoteReply, %{note_id: note.id}, authorize?: false)
+
+      assert ids(Ash.read!(MembersOnlyNote, actor: actor)) == [note.id]
+      assert Ash.read!(MembersOnlyNote, actor: other) == []
+
+      assert ids(Ash.read!(MembersOnlyNoteReply, actor: actor)) == [reply.id]
+      assert Ash.read!(MembersOnlyNoteReply, actor: other) == []
     end
   end
 

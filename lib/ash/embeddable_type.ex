@@ -569,9 +569,13 @@ defmodule Ash.EmbeddableType do
           :destroy_action,
           :update_action,
           :domain,
-          :skip_unknown_inputs,
           :__source__
         ])
+        |> Keyword.put(:skip_unknown_inputs,
+          type: {:wrap_list, {:or, [:atom, :string]}},
+          doc:
+            "A list of unknown inputs to skip when casting the embed, or `:*` to skip all unknown inputs. For a list of embeds, set it in the `items` constraints."
+        )
         |> Keyword.put(:on_update,
           type: {:one_of, [:update, :replace, :update_on_match]},
           default: :update_on_match,
@@ -863,6 +867,19 @@ defmodule Ash.EmbeddableType do
 
       @meta_keys [:__metadata__, :__meta__, :__lateral_join_source__, :__order__]
 
+      def equal?(%{__struct__: __MODULE__} = left, %{__struct__: __MODULE__} = right) do
+        __MODULE__
+        |> Ash.Resource.Info.attributes()
+        |> Enum.all?(fn attribute ->
+          Ash.Type.equal?(
+            attribute.type,
+            Map.get(left, attribute.name),
+            Map.get(right, attribute.name),
+            attribute.constraints
+          )
+        end)
+      end
+
       def equal?(left, right) when is_map(left) and is_map(right) do
         Map.drop(left, @meta_keys) == Map.drop(right, @meta_keys)
       end
@@ -1023,9 +1040,19 @@ defmodule Ash.EmbeddableType do
 
                       if unique_key_config.nils_distinct? do
                         not is_nil(this_value) and not is_nil(other_value) and
-                          Ash.Type.equal?(attribute.type, this_value, other_value)
+                          Ash.Type.equal?(
+                            attribute.type,
+                            this_value,
+                            other_value,
+                            attribute.constraints
+                          )
                       else
-                        Ash.Type.equal?(attribute.type, this_value, other_value)
+                        Ash.Type.equal?(
+                          attribute.type,
+                          this_value,
+                          other_value,
+                          attribute.constraints
+                        )
                       end
                     end)
                   end)
